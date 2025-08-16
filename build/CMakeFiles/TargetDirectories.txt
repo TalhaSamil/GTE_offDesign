@@ -1,0 +1,3 @@
+/home/samil/Documents/project02/build/CMakeFiles/gtperf.dir
+/home/samil/Documents/project02/build/CMakeFiles/edit_cache.dir
+/home/samil/Documents/project02/build/CMakeFiles/rebuild_cache.dir

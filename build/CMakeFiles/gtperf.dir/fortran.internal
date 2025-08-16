@@ -1,0 +1,7 @@
+# The fortran modules provided by this target.
+provides
+ gtperf_c_bindings.mod
+ gtperf_funcv_dispatch.mod
+ gtperf_funcv_user_mod.mod
+ gtperf_intrinsics.mod
+ gtperf_orig_interfaces.mod

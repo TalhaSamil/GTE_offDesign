@@ -1,0 +1,81 @@
+{
+  "version": "0.2",
+  "shafts": [
+    "HP",
+    "LP"
+  ],
+  "components": [
+    {
+      "type": "CompressorDP",
+      "name": "COMP",
+      "shaft": "HP",
+      "params": {
+        "PR": 1.6,
+        "ETA": 0.85,
+        "XM2": 0.3
+      },
+      "in1": {
+        "W": 10.0,
+        "T": 288.15,
+        "P": 101325.0,
+        "FAR": 0.0,
+        "WAR": 0.0,
+        "PS": 101325.0,
+        "TS": 288.15,
+        "M": 0.3
+      },
+      "in2": {},
+      "pos": [
+        0,
+        0
+      ]
+    },
+    {
+      "type": "CDNozzleDP",
+      "name": "NZ",
+      "shaft": null,
+      "params": {
+        "PAMB": 101325.0,
+        "A9Q8": 1.6,
+        "CD8": 0.98
+      },
+      "in1": {
+        "T": "[COMP.out1.T]",
+        "P": "[COMP.out1.P]",
+        "FAR": "[COMP.out1.FAR]",
+        "WAR": "[COMP.out1.WAR]"
+      },
+      "in2": {},
+      "pos": [
+        300,
+        0
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "COMP.out1",
+      "to": "NZ.in1"
+    }
+  ],
+  "indep": [
+    "PR_COMP",
+    "PWR_SUPP_HP",
+    "W7"
+  ],
+  "eqs": [
+    "shaft_balance('HP')",
+    "flowmatch([COMP.out1], [NZ.in1])",
+    "eq_tol(X[1] - 1.60, 1e-3)"
+  ],
+  "power": {
+    "HP": {
+      "supply": [
+        "X[2]"
+      ],
+      "demand": [
+        "[COMP.out1.PWR_DMD]"
+      ]
+    }
+  }
+}

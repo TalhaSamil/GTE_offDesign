@@ -1,0 +1,540 @@
+I need you to continue a project, which is defined below:
+
+GT-PERF-COMPAT-LOG v0.1.0
+Date: 2025-08-09
+Authoritative decisions & ABI (Fortran ⇄ C ⇄ Python)
+
+[LANG/BUILD]
+- Fortran standard: Fortran 2008 with ISO_C_BINDING.
+- Real type: real(C_DOUBLE) everywhere (equivalent to REAL*8).
+- Integers: integer(C_INT).
+- Logicals over ABI: integer(C_INT) (0=false, nonzero=true).
+- Strings in bind(C): pass (type(C_PTR) cstr, integer(C_SIZE_T) len); convert with C_F_POINTER and internal buffer.
+- Arrays: column-major, contiguous; lengths passed explicitly as integer(C_INT).
+- Library name: libgtperf (CMake target `gtperf`).
+
+[SYMBOL NAMES (bind(C))]
+- compressor_dp_c
+- compressor_od_c
+- combustor_c
+- turbine_dp_c
+- turbine_od_c
+- mixer_dp_c
+- condi_nozzle_od_c
+- cd_nozzle_dp_c
+- read_map_file_c
+- broydn_c             (thin C-binding wrapper that calls BROYDN)
+- set_funcv_c          (sets the active FUNCV implementation)
+- set_system_id_c      (integer selector for precompiled FUNCV variants; default 0)
+- get_last_error_c
+
+[FUNCV DISPATCH]
+- The symbol `FUNCV` remains and is called by BROYDN.
+- Implementation: module `gtperf_funcv_dispatch` holds:
+  - integer(C_INT) :: current_system_id = 0
+  - procedure(funcv_sig), pointer :: current_funcv => null()
+  - interface: subroutine funcv_sig(n,x,fvec) bind(NONE); import :: C_INT, C_DOUBLE; integer(C_INT), value :: n; real(C_DOUBLE) :: x(n), fvec(n); end
+  - public subroutines:
+      set_system_id_c(id:int) bind(C)
+      set_funcv_c(fp: C_FUNPTR) bind(C)  ! optional; prefer codegen in Phase 4
+- Default behavior if no func set: returns zeros in FVEC.
+
+[STATION VECTOR LAYOUT]  (Python↔Fortran; fixed order)
+Indexing is 1-based in Fortran, 0-based in Python; length = 17
+0: W      (kg/s)
+1: T      (K)
+2: TS     (K)
+3: P      (Pa)
+4: PS     (Pa)
+5: VEL    (m/s)
+6: XM     (-)
+7: RHO    (kg/m^3)
+8: CP     (J/kg-K)    @ total T
+9: CPS    (J/kg-K)    @ static TS
+10: H     (J/kg)      @ total T
+11: HS    (J/kg)      @ static TS
+12: FI    (-)         @ total T
+13: FIS   (-)         @ static TS
+14: R     (J/kg-K)
+15: FAR   (-)
+16: WAR   (-)
+
+[COMPONENT PORTS]
+- Each component exposes up to two inlets (in1, in2) and two outlets (out1, out2).
+- Unconnected ports are allowed; components must tolerate zero-flow on missing inputs.
+
+[SHAFTS]
+- Shaft is a named object (e.g., "HP", "LP"). Any rotating component may carry a `shaft_name`.
+- Balance equations are defined in the system (Phase 5); components also return power demand/supply fields when applicable.
+
+[EXECUTION MODES]
+- Mode 1 = Design Point:
+  - If graph is acyclic: run nodes in topo order, no system solve required.
+  - If cycles exist: require a system definition (indep vars & equations) and solve with BROYDN.
+- Mode 2 = Off-Design:
+  - Always require a system definition.
+- Mode 3 = TBD:
+  - Print exact error string: "Not yet defined."
+
+[ERROR CONVENTIONS]
+- All C-ABI wrappers return integer(C_INT) error code (0 = OK).
+- Component-level `ERROR` fields from original routines are mirrored out and also reflected in the wrapper’s return code if >0.
+
+[MAP LOADING]
+- `read_map_file_c` loads maps once and returns heap-allocated arrays via caller-provided buffers.
+- Reynolds correction inputs/outputs preserved exactly as in original code.
+
+[PYTHON INTEROP]
+- Python uses `ctypes` only.
+- Pointers passed via `numpy.ndarray(dtype=np.float64, order='F')` where applicable.
+- Strings passed as UTF-8 bytes plus length to the C-ABI shim.
+
+[USER EQUATIONS (Phase 4+)]
+- Independent variables: packed into X in the registry order defined by Python.
+- Dependent equations: FVEC[i] computed by generated Fortran `funcv_user`.
+- Mixer keeps an internal iteration (not added to global system size).
+
+[REQUIRED LITERALS / MESSAGES]
+- Third execution option must print: "Not yet defined."
+
+[SEMVER]
+- Bump minor version if:
+  - Station vector layout changes
+  - Any bind(C) name changes
+  - Equation DSL keywords change
+- Keep this header line updated: GT-PERF-COMPAT-LOG vMAJOR.MINOR.PATCH
+
+
+
+
+The phases are broken as follows:
+
+Phase 1 — Core ABI & data model (Fortran ⇄ C ABI ⇄ Python)
+
+Goal: Compile your existing Fortran into a shared library with stable C bindings and a minimal Python driver that can call COMPRESSOR_DP/OD, COMBUSTOR, TURBINE_DP/OD, MIXER_DP, READMAPFILE, CONDI_NOZZLE_OD, CD_NOZZLE.
+
+Key decisions
+
+    All interop via ISO_C_BINDING (bind(C, name="...")); no f2py.
+
+    No CHARACTER args in bind(C) procedures: pass C strings as (type(C_PTR) cstr, integer(C_SIZE_T) len) and convert inside Fortran.
+
+    All reals are real(C_DOUBLE). All arrays are contiguous column-major; Python passes pointers.
+
+    Return codes as integer(C_INT) and booleans as logical(C_BOOL) or integer(C_INT) (pick one; we’ll use C_INT everywhere for simplicity).
+
+Deliverables
+
+    A small Fortran “shim” module that wraps each of your subroutines with bind(C) entry points (no algo changes).
+
+    CMake build that produces libgtperf.[so|dll|dylib].
+
+    Python loader (ctypes) and two smoke tests (call COMPRESSOR_DP and CD_NOZZLE with dummy inputs; check outputs are finite).
+
+Acceptance
+
+    Library compiles on your machine.
+
+    Python can call each wrapper without segfaults.
+
+Phase 2 — Equation system dispatch for Broyden (decouple FUNCV)
+
+Goal: Keep your BROYDN(X,N,CHECK) intact, but make FUNCV a dispatcher so we can plug different equation systems (cycle, mixer-internal, user-defined) without rewriting Broyden.
+
+Key decisions
+
+    FUNCV stays as the symbol Broyden calls, but internally forwards to a procedure pointer selected at runtime:
+
+        procedure(funcv_sig), pointer :: current_funcv => null()
+
+        type(C_FUNPTR) :: current_funcv_c
+
+        subroutine set_funcv(fptr) bind(C) to set it from Python via a tiny C shim (ctypes can pass C function pointers only via a C helper).
+
+    Provide two built-in FUNCV implementations compiled in Fortran:
+
+        funcv_cycle_default (for linear flowpaths, DP with no recycles → mostly no-op, used to prove plumbing)
+
+        funcv_mixer_local (used only by MIXER_DP wrapper; mixer iterations remain local)
+
+Deliverables
+
+    Dispatcher FUNCV and set_funcv API in Fortran.
+
+    A C helper that holds a function pointer and forwards to Python callbacks only if you want Python‐side equations. (We’ll also support the safer path: code-gen equations into Fortran; see Phase 4.)
+
+Acceptance
+
+    You can switch equation systems at runtime from Python and see different residuals returned.
+
+Phase 3 — Component graph & execution engine (Python)
+
+Goal: Node-and-edge representation of the flowpath with two inlets & two outlets per component, optional shaft link, and three run modes.
+
+Key decisions
+
+    Graph schema: each node = component instance; each port = named inlet/outlet (in1, in2, out1, out2). Edges carry “station” state vectors.
+
+    Station struct (Python): dense float64 array with a fixed field order (defined in the log file below).
+
+    Execution modes:
+
+        Design Point (DP): if the graph is acyclic → topological order, call DP wrappers.
+
+        If a recycle/bleed loop exists → require a system definition; call Broyden with the dispatcher.
+
+        Off-Design (OD): always require a system definition (indep vars + equations).
+
+        Mode 3: print “Not yet defined.” (spec requirement)
+
+    Shaft connection metadata only (no physics here). Power balance is enforced via equations in later phases.
+
+Deliverables
+
+    Python classes: Component, Port, Edge, Station, Shaft, EngineGraph.
+
+    Executable runner run_dp(graph) and run_od(graph, system) that map graph nodes to Fortran calls, marshalling arrays.
+
+Acceptance
+
+    Build a tiny twin-spool example (LPC→HPC→Comb→HPT→LPT→Nozzle, plus mixer DP) and get finite numbers.
+
+Phase 4 — User equations: DSL → Fortran code-gen (no Python callbacks in the solver path)
+
+Goal: Let users define independent/dependent variables in a small expression DSL; Python generates a minimal funcv_user.f90 with a single funcv_user subroutine; CMake recompiles; dispatcher switches to it; Broyden runs fully in Fortran.
+
+Key decisions
+
+    Simple expression language mapped to Fortran (no control flow): arithmetic, [] to reference component fields, helper funcs (e.g., mass_balance(), shaft_power()).
+
+    Variable registry assigns each independent variable an index in X.
+
+    Mixer iterations remain local inside its Fortran routine (as you prefer).
+
+Deliverables
+
+    DSL parser, code generator, and recompile step.
+
+    Examples: (a) no-recycle DP blank system; (b) OD spool-speed + beta map solve; (c) recuperator loop example.
+
+Acceptance
+
+    Change equations in the GUI/JSON, regenerate, recompile in seconds, and solve.
+
+Phase 5 — Shaft & balances
+
+Goal: Formalize mechanical links and convenience DSL terms (e.g., shaft_balance(HP) = 0, flowmatch(nodeA.out1, nodeB.in1) = 0).
+
+Deliverables
+
+    Shaft registry (Python) and Fortran helpers that compute power terms from component outputs (already present in your comps).
+
+    DSL intrinsics for common balances.
+
+Acceptance
+
+    HP and LP shaft balances converge in OD on a mixed twin-spool example.
+
+Phase 6 — GUI (flowpath editor)
+
+Goal: Visual node editor to draw the engine, set modes, and attach equations.
+
+Choices
+
+    Python desktop (PySide6/Qt): node-graph widget, tables for parameters, validate connections (≤2 in, ≤2 out).
+
+    Exports a JSON that the runner and code-gen consume.
+
+Acceptance
+
+    Draw a flowpath, hit “Run DP” or “Run OD”, get results and residuals.
+
+Phase 7 — Packaging, tests, samples
+
+    Unit tests for marshalling, numeric smoke tests for each component, example maps, and two complete engines (simple turbojet and mixed twin-spool turbofan).
+
+
+Phase 2 notes:
+GT-PERF-COMPAT-LOG — Phase 2 Continuation
+
+[ABI CLARIFICATION — SCALAR ARGUMENTS]
+
+    In all bind(C) procedures:
+
+        Scalar inputs from C/Python → , value (e.g., real(C_DOUBLE), value :: T7).
+
+        Scalar outputs/inouts → no value (passed by pointer).
+
+        Arrays → no value, passed by reference ((*) or explicit size).
+
+        Strings/buffers → (type(C_PTR), value :: cstr; integer(C_SIZE_T), value :: len).
+
+    This rule was adopted after resolving segfaults caused by intent(in) on scalars; replacing with value fixed the issue.
+
+[PHASE 2 DISPATCHER — FUNCV DECOUPLING]
+
+    Added Fortran module gtperf_funcv_dispatch implementing FUNCV as a runtime dispatcher.
+
+    Exports (bind(C) names):
+
+        set_system_id_c(int) — select precompiled FUNCV variant.
+
+        set_funcv_c(C_FUNPTR) — install C/Python FUNCV callback; NULL clears.
+
+        broydn_c(double* x, int n, int* check) — thin wrapper for BROYDN solver.
+
+        funcv_eval_c(int n, const double* x, double* fvec) — dev/test helper to call FUNCV once without solver.
+
+        get_last_error_c() — returns last error code (Phase 2: always 0).
+
+    Built-in FUNCV IDs:
+
+        1 → funcv_cycle_default: returns all zeros in fvec.
+
+        2 → funcv_mixer_local: returns x - 1 elementwise.
+
+    Default behavior: If current_system_id is 0 and no current_funcv is set, fvec is filled with zeros.
+
+[PHASE 2 SMOKE TEST SUMMARY]
+Test run of funcv_eval_c via Python ctypes:
+
+ID=1: [0. 0. 0.]
+ID=2: [-0.5  0.   0.5]
+Python cb: [-1.5 -1.  -0.5]
+Default: [0. 0. 0.]
+
+Confirmed dispatcher can switch between built-ins and Python callback at runtime.
+
+
+please append the smoke test in the smoke_test.py file below:
+from gtperf import (
+    compressor_dp, cd_nozzle_dp,
+    set_system_id, set_funcv, funcv_eval
+)
+import numpy as np
+
+# -------------------------
+# Phase 1 smoke: component wrappers
+# -------------------------
+
+comp_out, rc = compressor_dp(
+    T1=288.15, P1=101325.0, PR=1.5, ETA=0.85, XM2=0.3,
+    W1=10.0, FAR=0.0, WAR=0.0
+)
+print("compressor_dp rc:", rc)
+print("all outputs:", comp_out)
+
+noz_out, rc = cd_nozzle_dp(
+    T7=1200.0, P7=300000.0, W7=10.0, FAR7=0.02, WAR7=0.0,
+    PAMB=101325.0, A9Q8=1.6, CD8=0.98
+)
+print("cd_nozzle_dp rc:", rc)
+print("all outputs:", noz_out)
+
+# -------------------------
+# Phase 2 smoke: FUNCV dispatcher
+# -------------------------
+
+# Example Python FUNCV callbacks
+def _py_funcv_zero(n, x_ptr, f_ptr):
+    nx = n
+    X = np.ctypeslib.as_array(x_ptr, shape=(nx,))
+    F = np.ctypeslib.as_array(f_ptr, shape=(nx,))
+    F[:] = 0.0
+
+def _py_funcv_shift(n, x_ptr, f_ptr):
+    nx = n
+    X = np.ctypeslib.as_array(x_ptr, shape=(nx,))
+    F = np.ctypeslib.as_array(f_ptr, shape=(nx,))
+    F[:] = X - 2.0
+
+x = np.array([0.5, 1.0, 1.5], dtype=np.float64)
+
+set_system_id(1)          # built-in zeros
+set_funcv(None)
+print("ID=1:", funcv_eval(x))   # -> [0, 0, 0]
+
+set_system_id(2)          # built-in (x-1)
+print("ID=2:", funcv_eval(x))   # -> [-0.5, 0.0, 0.5]
+
+set_system_id(0)          # use Python callback
+set_funcv(_py_funcv_shift)
+print("Python cb:", funcv_eval(x))  # -> [-1.5, -1.0, -0.5]
+
+set_funcv(None)           # clear back to zeros
+print("Default:", funcv_eval(x))    # -> [0, 0, 0]
+
+
+Smoke test results:
+
+
+compressor_dp rc: 0
+all outputs: (10.0, 329.72482615013325, 323.90781741679234, 151987.5, 142786.76658817998, 108.20492058636131, 0.06017943153694603, 1.535694781037689, 1006.5843497748774, 1006.1880506987216, 31751.56552944592, 25897.41311273452, 2.31798664676042, 2.255540740798029, 287.05269, 0.0, 0.0, 417965.50394445943)
+cd_nozzle_dp rc: 0
+all outputs: (1200.0, 300000.0, 10.0, 161867.14537813546, 1035.2027053249033, 1.0, 0.02925815341463293, 0.02, 0.0, 1200.0, 300000.0, 10.0, 45120.161497301706, 752.7094159429186, 1.8939232814715132, 0.046813045463412695, 1020.0466210350241, 0.02, 0.0)
+ID=1: [0. 0. 0.]
+ID=2: [-0.5  0.   0.5]
+Python cb: [-1.5 -1.  -0.5]
+Default: [0. 0. 0.]
+
+
+Phase 3 is completed. Smoke test file:
+
+
+from gtperf import (
+    compressor_dp, cd_nozzle_dp,
+    set_system_id, set_funcv, funcv_eval
+)
+import numpy as np
+
+# -------------------------
+# Phase 1 smoke: component wrappers
+# -------------------------
+
+comp_out, rc = compressor_dp(
+    T1=288.15, P1=101325.0, PR=1.5, ETA=0.85, XM2=0.3,
+    W1=10.0, FAR=0.0, WAR=0.0
+)
+print("compressor_dp rc:", rc)
+print("all outputs:", comp_out)
+
+noz_out, rc = cd_nozzle_dp(
+    T7=1200.0, P7=300000.0, W7=10.0, FAR7=0.02, WAR7=0.0,
+    PAMB=101325.0, A9Q8=1.6, CD8=0.98
+)
+print("cd_nozzle_dp rc:", rc)
+print("all outputs:", noz_out)
+
+# -------------------------
+# Phase 2 smoke: FUNCV dispatcher
+# -------------------------
+
+# Example Python FUNCV callbacks
+def _py_funcv_zero(n, x_ptr, f_ptr):
+    nx = n
+    X = np.ctypeslib.as_array(x_ptr, shape=(nx,))
+    F = np.ctypeslib.as_array(f_ptr, shape=(nx,))
+    F[:] = 0.0
+
+
+def _py_funcv_shift(n, x_ptr, f_ptr):
+    nx = n
+    X = np.ctypeslib.as_array(x_ptr, shape=(nx,))
+    F = np.ctypeslib.as_array(f_ptr, shape=(nx,))
+    F[:] = X - 2.0
+
+
+x = np.array([0.5, 1.0, 1.5], dtype=np.float64)
+
+set_system_id(1)          # built-in zeros
+set_funcv(None)
+print("ID=1:", funcv_eval(x))   # -> [0, 0, 0]
+
+set_system_id(2)          # built-in (x-1)
+print("ID=2:", funcv_eval(x))   # -> [-0.5, 0.0, 0.5]
+
+set_system_id(0)          # use Python callback
+set_funcv(_py_funcv_shift)
+print("Python cb:", funcv_eval(x))  # -> [-1.5, -1.0, -0.5]
+
+set_funcv(None)           # clear back to zeros
+print("Default:", funcv_eval(x))    # -> [0, 0, 0]
+
+
+# -------------------------
+# Phase 3 smoke: minimal graph (Compressor → CD Nozzle)
+# -------------------------
+from gtperf_phase3_engine import (
+    GTPerfLib, EngineGraph, Compressor, CDNozzle, MODE_DP,
+    IDX_W, IDX_T, IDX_P, IDX_FAR, IDX_WAR, IDX_PS, IDX_TS, IDX_XM
+)
+
+# 1) Load the native lib (expects ../build/libgtperf.* relative to this file)
+lib = GTPerfLib()
+
+# 2) Build a tiny graph
+g = EngineGraph()
+comp = g.add(Compressor("COMP", PR=1.6, ETA=0.85, XM2=0.30))         # DP params
+noz  = g.add(CDNozzle("NZ", PAMB=101325.0, A9Q8=1.6, CD8=0.98))      # Nozzle params
+g.connect("COMP", "out1", "NZ", "in1")
+
+# 3) Seed inlet station (COMP.in1)
+s_in = comp.in1.station
+s_in[IDX_W]   = 10.0         # kg/s
+s_in[IDX_T]   = 288.15       # K
+s_in[IDX_P]   = 101325.0     # Pa
+s_in[IDX_FAR] = 0.0
+s_in[IDX_WAR] = 0.0
+s_in[IDX_PS]  = 101325.0     # if you have a static available; ok to leave 0
+s_in[IDX_TS]  = 288.15
+s_in[IDX_XM]  = 0.30         # Mach at compressor exit target (used as default)
+
+# 4) Run DP
+g.run(lib, MODE_DP)
+
+# 5) Inspect results
+s_comp_out = comp.out1.station
+s_nz_9     = noz.out1.station  # station at plane 9
+
+print("\n--- Phase 3: Compressor → CD Nozzle (DP) ---")
+print("Compressor out (W,T,P,FAR):",
+      s_comp_out[IDX_W], s_comp_out[IDX_T], s_comp_out[IDX_P], s_comp_out[IDX_FAR])
+print("  extra:", comp.last_outputs)  # includes A2 and PWR_DMD
+
+print("Nozzle 9-plane (W,T,P,PS,TS,M,FAR):",
+      s_nz_9[IDX_W], s_nz_9[IDX_T], s_nz_9[IDX_P],
+      s_nz_9[IDX_PS], s_nz_9[IDX_TS], s_nz_9[IDX_XM], s_nz_9[IDX_FAR])
+
+print("  extra:", noz.last_outputs)   # includes A8, A9, V9, retcode
+
+Phase 3 smoke test results:
+
+compressor_dp rc: 0
+all outputs: (10.0, 329.72482615013325, 323.90781741679234, 151987.5, 142786.76658817998, 108.20492058636131, 0.06017943153694603, 1.535694781037689, 1006.5843497748774, 1006.1880506987216, 31751.56552944592, 25897.41311273452, 2.31798664676042, 2.255540740798029, 287.05269, 0.0, 0.0, 417965.50394445943)
+cd_nozzle_dp rc: 0
+all outputs: (1200.0, 300000.0, 10.0, 161867.14537813546, 1035.2027053249033, 1.0, 0.02925815341463293, 0.02, 0.0, 1200.0, 300000.0, 10.0, 45120.161497301706, 752.7094159429186, 1.8939232814715132, 0.046813045463412695, 1020.0466210350241, 0.02, 0.0)
+ID=1: [0. 0. 0.]
+ID=2: [-0.5  0.   0.5]
+Python cb: [-1.5 -1.  -0.5]
+Default: [0. 0. 0.]
+
+--- Phase 3: Compressor → CD Nozzle (DP) ---
+Compressor out (W,T,P,FAR): 10.0 336.7877587472924 162120.0 0.0
+  extra: {'A2': 0.05702449949139483, 'PWR_DMD': 489077.9371114621, 'retcode': 0}
+Nozzle 9-plane (W,T,P,PS,TS,M,FAR): 10.0 336.7877587472924 162120.0 22902.254898060906 192.5340141821131 1.9338373228871457 0.0
+  extra: {'retcode': 0, 'A8': 0.028025335338090204, 'A9': 0.04484053654094433, 'V9': 538.1701123258142, 'stn8': {'T': 336.7877587472924, 'P': 162120.0, 'W': 10.0, 'PS': 85586.91490066066, 'TS': 280.67500420989984, 'M': 1.0, 'FAR': 0.0, 'WAR': 0.0}}
+
+
+
+Phase 3 continuation log:
+GT-PERF CONTINUATION LOG — End of Phase 3
+-----------------------------------------
+• EngineGraph + Component classes implemented in gtperf_phase3_engine.py.
+• GTPerfLib loads from ../build/libgtperf.so by default; Phase 2 bindings set up.
+• Station is 17×float64 Fortran-contiguous with fixed indices (IDX_* constants).
+
+Wired native calls:
+  - Compressor: compressor_dp_c (safe_stub=False, 8 value doubles + 18 double* outs + int* retcode).
+  - CDNozzle: cd_nozzle_dp_c (safe_stub=False, 8 value doubles + 9 double* (stn8) + 10 double* (stn9) + int* retcode).
+
+Safe stubs: Combustor, Turbine, Mixer, ConvergingNozzleOD.
+
+Smoke test:
+  - Compressor DP → Nozzle DP chain working without memory issues.
+  - Gas-table warning now avoided by correct argtypes (fixed compressor out count 19→18).
+  - FAR/W overlap issue from earlier phases fixed by avoiding chained assignment for C_DOUBLE().
+
+Key dev conventions:
+  1. Keep safe_stub=True until Fortran bind(C) mapping verified.
+  2. Match Fortran value vs pointer exactly in ctypes argtypes.
+  3. Assert arg count matches len(c_args) before call.
+  4. For “, value” arguments use C_DOUBLE / C_INT, all others POINTER(...).
+  5. Set restype=None for Fortran subroutines.
+
+Next steps for Phase 4:
+  - Wire next native component (combustor, turbine, etc.) by pasting bind(C) block.
+  - Flip safe_stub to False only after arg mapping is verified.
+  - Extend EngineGraph for new simulation logic as required in Phase 4.
+
+
+I need you to do the Phase 4.

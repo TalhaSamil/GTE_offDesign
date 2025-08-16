@@ -1,0 +1,19 @@
+in this directory (/project), run:
+
+cmake -S . -B build
+cmake --build build -j
+
+then, activate .venv environment
+
+. .venv/bin/activate
+
+then, go to /python directory
+
+cd python
+
+then, run smoke tests:
+
+python -m smoke_test
+
+I could run GUI without venv (I could not run with venv). To do it, go to /python/gui. run:
+python main.py
